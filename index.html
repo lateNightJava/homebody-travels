@@ -51,6 +51,11 @@
     .checkout-summary h3 { font-family: Fraunces, Georgia, serif; font-size: 20px; margin: 0 0 8px; }
     .checkout-actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 20px; }
     .checkout-actions .card-book { margin: 0; }
+    .card-book.is-busy { display: inline-flex; align-items: center; gap: 8px; cursor: progress; }
+    .card-book.is-busy::before { content: ""; width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 0.8s linear infinite; }
+    .back-link.is-disabled { pointer-events: none; opacity: 0.5; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .card-book.is-busy::before { animation-duration: 2.4s; } }
     .resume { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 640px; padding: 16px 20px; margin: 0 0 24px; border: 1px solid var(--accent); border-radius: 16px; background: var(--bg); }
     .resume-meta { color: var(--muted); font-size: 14px; }
     .resume-actions { display: flex; align-items: center; gap: 14px; flex: none; }
@@ -175,6 +180,7 @@
     #trip-detail-view .back-link { display: inline-block; margin-bottom: 12px; }
     #trip-details { max-width: 640px; }
     [hidden] { display: none !important; }
+    html:not(.ready) main, html:not(.ready) .nav-user, html:not(.ready) #nav-links { visibility: hidden; }
 
     @media (max-width: 760px) {
       nav { flex-wrap: wrap; row-gap: 8px; }
@@ -447,7 +453,7 @@
 
   <footer class="wrap">© 2026 Homebody Travels · Hotel bookings powered by Fora · Demo site</footer>
 
-  <script src="https://test-htp.tokenex.com/Iframe/iframe-v3.82.min.js"></script>
+  <script src="https://test-htp.tokenex.com/Iframe/iframe-v3.82.min.js" defer></script>
   <script>
     const FORA_APP_ORIGIN = "https://qa2.advisor.forastaging.net";
     const ADVISOR_SLUG = new URLSearchParams(location.search).get("advisor") || "mark";
@@ -763,7 +769,7 @@
       return `#/checkout/${encodeURIComponent(state.cartId)}/${step}${booking}`;
     }
 
-    async function checkRate(cartId, { id: rateId, member_rate_required: memberRateRequired }) {
+    async function checkRate(cartId, { id: rateId, program_id: programId, member_rate_required: memberRateRequired }) {
       roomsStatus.className = "status";
       roomsStatus.textContent = "Confirming the price and terms…";
 
@@ -771,9 +777,9 @@
         const rate = await workerJson(`/carts/${encodeURIComponent(cartId)}/rate-checks`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ rate_id: rateId })
+          body: JSON.stringify({ rate_id: rateId, program_id: programId })
         });
-        const state = { cartId, rateId, version: rate.cart_version, memberRateRequired, hotel: currentHotel, stay: currentStay, rate };
+        const state = { cartId, rateId, programId, version: rate.cart_version, memberRateRequired, hotel: currentHotel, stay: currentStay, rate };
         saveCheckoutState(state);
         rememberCheckout(state);
         location.hash = checkoutPath(state, "details");
@@ -841,7 +847,7 @@
         const rate = await workerJson(`/carts/${encodeURIComponent(checkout.cartId)}/rate-checks`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ rate_id: checkout.rateId })
+          body: JSON.stringify({ rate_id: checkout.rateId, program_id: checkout.programId })
         });
         const state = { ...checkout, rate, version: rate.cart_version };
         saveCheckoutState(state);
@@ -1006,8 +1012,7 @@
       const usingNewCard = cardSelect.value === NEW_CARD;
       if (usingNewCard && (!checkoutCapture || !checkoutCardForm.reportValidity())) return;
       if (state.memberRateRequired && !loyaltyInput.reportValidity()) return;
-      toReviewButton.disabled = true;
-      selectionStatus.className = "status";
+      const stopBusy = startBusy(toReviewButton, "Saving…", selectionStatus, []);
 
       try {
         if (usingNewCard) {
@@ -1023,20 +1028,42 @@
         rememberCheckout(state);
         location.hash = checkoutPath(state, "review");
       } catch (error) {
+        stopBusy();
         selectionStatus.className = "status error";
         selectionStatus.textContent = error.message;
       } finally {
-        toReviewButton.disabled = false;
+        stopBusy();
       }
+    }
+
+    function startBusy(button, label, statusEl, messages) {
+      const original = button.textContent;
+      button.disabled = true;
+      button.textContent = label;
+      button.classList.add("is-busy");
+      button.setAttribute("aria-busy", "true");
+      statusEl.className = "status";
+      const timers = messages.map(([delay, text]) => setTimeout(() => (statusEl.textContent = text), delay));
+
+      return () => {
+        timers.forEach(clearTimeout);
+        button.disabled = false;
+        button.textContent = original;
+        button.classList.remove("is-busy");
+        button.removeAttribute("aria-busy");
+      };
     }
 
     async function confirmBooking() {
       const user = currentUser();
       const state = selectedRoom;
       if (!state || !user) return;
-      bookButton.disabled = true;
-      reviewStatus.className = "status";
-      reviewStatus.textContent = "Booking your room…";
+      editDetailsLink.classList.add("is-disabled");
+      const stopBusy = startBusy(bookButton, "Booking…", reviewStatus, [
+        [0, "Booking your room…"],
+        [4000, "Confirming with the hotel…"],
+        [12000, "Still working. Hotels can take up to a minute, so please keep this page open."]
+      ]);
 
       try {
         const response = await fetch(`${WORKER_URL}/carts/${encodeURIComponent(state.cartId)}/bookings`, {
@@ -1053,10 +1080,12 @@
         saveCheckoutState(state);
         location.hash = checkoutPath(state, "confirmation", booking.id);
       } catch (error) {
+        stopBusy();
         reviewStatus.className = "status error";
         reviewStatus.textContent = error.message;
       } finally {
-        bookButton.disabled = false;
+        stopBusy();
+        editDetailsLink.classList.remove("is-disabled");
       }
     }
 
@@ -1068,7 +1097,8 @@
       };
       confirmationTitle.textContent = titles[booking.status] ?? "You're booked!";
       confirmationStatus.className = booking.status === "Failed" ? "status error" : "status";
-      confirmationStatus.textContent = messages[booking.status] ?? "Your stay is confirmed. We can't wait to hear about it.";
+      confirmationStatus.textContent =
+        (booking.status === "Failed" && booking.error?.message) || messages[booking.status] || "Your stay is confirmed. We can't wait to hear about it.";
       renderDetails(confirmationDetails, [
         ["Confirmation", booking.confirmation_number],
         ["Hotel", state.hotel],
@@ -1565,6 +1595,7 @@
 
     const savedUser = currentUser();
     savedUser ? showLoggedIn(savedUser) : showLoggedOut();
+    document.documentElement.classList.add("ready");
 
     loginForm.addEventListener("submit", event => {
       event.preventDefault();

@@ -152,7 +152,7 @@ async function startForaCart(env, supplierId, { start, end, adults }) {
     throw new Error(`Fora cart start failed (${result.status}): ${JSON.stringify(result.data)}`);
   }
 
-  return { cart_id: result.data.id, status: result.data.status, version: result.data.version };
+  return { cart_id: result.data.id, status: result.data.status };
 }
 
 async function fetchForaCart(env, cartId) {
@@ -162,7 +162,11 @@ async function fetchForaCart(env, cartId) {
     throw new Error(`Fora cart request failed (${result.status}): ${JSON.stringify(result.data)}`);
   }
 
-  const { status, version, providers, programs } = result.data;
+  const { status, programs } = result.data;
+  const providers = programs.map(program => ({
+    name: program.name,
+    status: program.status === "searching" ? "pending" : program.status
+  }));
   const rates = programs.flatMap(program =>
     program.rates
       .filter(rate => rate.price)
@@ -170,45 +174,49 @@ async function fetchForaCart(env, cartId) {
         id: rate.id,
         program_id: program.id,
         program_name: program.name,
-        member_rate_required: program.member_rate_required,
         room_description: rate.room,
         is_refundable: rate.cancellations.some(cancellation => cancellation.refundable),
         price: { total: rate.price.total ?? rate.price.nightly, currency: rate.price.currency }
       }))
   );
-  return { status, version, providers, rates };
+  return { status, providers, rates };
 }
 
-async function checkForaRate(env, cartId, rateId) {
-  const result = await sendForaJson(env, "POST", `/carts/${cartId}/rate-checks/`, { rate_id: rateId });
+async function checkForaRate(env, cartId, rateId, programId) {
+  const result = await sendForaJson(env, "POST", `/carts/${cartId}/rate-checks/`, {
+    rate_id: rateId,
+    program_id: programId
+  });
   if ([400, 403, 404, 409].includes(result.status)) return null;
   if (!result.ok) {
     throw new Error(`Fora rate check failed (${result.status}): ${JSON.stringify(result.data)}`);
   }
 
-  const rate = result.data;
+  const { version, rate } = result.data;
   return {
     id: rate.id,
+    program_id: rate.program_id,
     room_description: rate.room,
     price: rate.price ? { total: rate.price.total ?? rate.price.nightly, currency: rate.price.currency } : null,
     is_refundable: rate.cancellations.some(cancellation => cancellation.refundable),
     cancellations: rate.cancellations,
     deposits: [],
-    cart_version: rate.cart_version
+    cart_version: version
   };
 }
 
 async function fetchForaCards(env, clientId) {
   const { access_token } = await getForaToken(env);
-  const response = await fetch(`${env.FORA_API_BASE}/contacts/${clientId}/cards/`, {
+  const query = new URLSearchParams({ include_expired: "true", limit: "100" });
+  const response = await fetch(`${env.FORA_API_BASE}/contacts/${clientId}/cards/?${query}`, {
     headers: { Authorization: `Bearer ${access_token}`, "Fora-Api-Version": FORA_API_VERSION }
   });
   if (!response.ok) {
     throw new Error(`Fora cards request failed (${response.status}): ${await response.text()}`);
   }
 
-  const { cards } = await response.json();
-  return cards;
+  const { results } = await response.json();
+  return results;
 }
 
 async function getForaJson(env, path) {
@@ -276,12 +284,18 @@ function foraResult(result, env, failure) {
 }
 
 function saveForaCheckout(env, cartId, { cardId, loyaltyNumber }, user) {
-  return sendForaJson(env, "PATCH", `/carts/${cartId}/`, {
+  return sendForaJson(env, "PATCH", `/carts/${cartId}/checkout/`, {
     contact_id: user.fora_client_id,
     card_id: cardId,
     email: user.email,
     ...(loyaltyNumber ? { loyalty_number: loyaltyNumber } : {})
   });
+}
+
+const BOOKING_STATUS_LABELS = { pending: "Pending", confirmed: "Booked", failed: "Failed" };
+
+function labelBookingStatus(booking) {
+  return { ...booking, status: BOOKING_STATUS_LABELS[booking.status] ?? booking.status };
 }
 
 async function fetchForaBookingStatus(env, bookingId) {
@@ -290,7 +304,7 @@ async function fetchForaBookingStatus(env, bookingId) {
     throw new Error(`Fora booking status failed (${result.status}): ${JSON.stringify(result.data)}`);
   }
 
-  return result.data;
+  return labelBookingStatus(result.data);
 }
 
 function bookingSummary(booking) {
@@ -471,10 +485,13 @@ export default {
     if (request.method === "POST" && rateCheckMatch) {
       const body = await request.json().catch(() => null);
       const rateId = typeof body?.rate_id === "string" ? body.rate_id : "";
-      if (!rateId || rateId.length > MAX_RATE_ID_LENGTH) return json({ error: "Choose a room." }, 400, env);
+      const programId = typeof body?.program_id === "string" ? body.program_id : "";
+      if (!rateId || rateId.length > MAX_RATE_ID_LENGTH || !CARD_ID_PATTERN.test(programId)) {
+        return json({ error: "Choose a room." }, 400, env);
+      }
 
       try {
-        const rate = await checkForaRate(env, rateCheckMatch[1], rateId);
+        const rate = await checkForaRate(env, rateCheckMatch[1], rateId, programId);
         if (!rate) return json({ error: "This room is no longer available." }, 404, env);
         return json(rate, 200, env);
       } catch (err) {
@@ -565,8 +582,10 @@ export default {
 
       try {
         const result = await postForaJson(env, `/carts/${bookingMatch[1]}/bookings/`, { version });
-        if (result.ok) await rememberBooking(env, user, result.data);
-        return foraResult(result, env, "We couldn't book this room.");
+        if (!result.ok) return foraResult(result, env, "We couldn't book this room.");
+        const booking = labelBookingStatus(result.data);
+        await rememberBooking(env, user, booking);
+        return json(booking, result.status, env);
       } catch (err) {
         console.error(err);
         return json({ error: "We couldn't book this room. Please try again." }, 502, env);
