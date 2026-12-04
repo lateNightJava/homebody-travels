@@ -105,6 +105,7 @@ async function createForaClient(env, { firstName, lastName, email, phone }) {
       "Fora-Api-Version": "1"
     },
     body: JSON.stringify({
+      type: "client",
       first_name: firstName,
       last_name: lastName,
       emails: [{ address: email, type: "personal" }],
@@ -248,15 +249,14 @@ async function sendForaJson(env, method, path, body) {
 }
 
 function grantForaCard(env, clientId) {
-  return postForaJson(env, `/contacts/${clientId}/card-grants/`, {
+  return postForaJson(env, `/contacts/${clientId}/cards/`, {
     origin: env.CARD_ORIGIN_OVERRIDE || env.ALLOWED_ORIGIN
   });
 }
 
 function createForaCard(env, clientId, card) {
   const address = card?.billing_address ?? {};
-  return postForaJson(env, `/contacts/${clientId}/granted-cards/`, {
-    grant: card?.grant,
+  return postForaJson(env, `/contacts/${clientId}/cards/${card.card_id}/`, {
     number_token: card?.number_token,
     cvv_token: card?.cvv_token,
     first_six: card?.first_six,
@@ -530,6 +530,7 @@ export default {
       const user = await env.USERS.get(`${USER_KEY_PREFIX}${userCardsMatch[1]}`, "json");
       if (!user?.fora_client_id) return json({ error: "Log in again to add a card." }, 404, env);
       const card = await request.json().catch(() => null);
+      if (!CARD_ID_PATTERN.test(card?.card_id ?? "")) return json({ error: "Start adding your card again." }, 400, env);
 
       try {
         return foraResult(
