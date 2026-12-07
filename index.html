@@ -1490,7 +1490,7 @@
         frame.on("error", data => onFieldError(new Error(`TokenEx refused the field: ${JSON.stringify(data)}`)));
         frame.load();
       }
-      return { cardId: form.id, number, cvv };
+      return { grant: form.grant, number, cvv };
     }
 
     async function saveCapturedCard(capture, formEl) {
@@ -1502,7 +1502,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          card_id: capture.cardId,
+          grant: capture.grant,
           number_token: number.token,
           cvv_token: cvv.token,
           first_six: number.firstSix,
